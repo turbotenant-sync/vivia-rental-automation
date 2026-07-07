@@ -1,179 +1,167 @@
-# VIVIA PROPERTY OS v3
+import { z } from 'zod';
+import { createEndpoint, WebhookEvents, Employees } from 'zite-integrations-backend-sdk';
+import { Client } from '@hubspot/api-client';
 
-Multi-tenant rental operations system connecting:
-Fillout → HubSpot → Stripe → TurboTenant Live Listings → Zite Database → Twilio SMS → Cal.com Scheduling
+export default createEndpoint({
+  description: 'Single webhook intake for Stripe, HubSpot, QuickBooks, and external service events. Normalizes, deduplicates, routes, and logs every delivery.',
+  webhook: {},
+  inputSchema: z.object({
+    // Flexible schema — every provider sends different shapes.
+    // Common fields across providers:
+    id: z.string().optional(),
+    type: z.string().optional(),
+    // Stripe shape
+    data: z.object({
+      object: z.record(z.unknown()).optional(),
+    }).optional(),
+    // HubSpot shape
+    portalId: z.number().optional(),
+    objectId: z.number().optional(),
+    propertyName: z.string().optional(),
+    propertyValue: z.string().optional(),
+    subscriptionType: z.string().optional(),
+    // QuickBooks shape
+    entity: z.string().optional(),
+    entityId: z.string().optional(),
+    operation: z.string().optional(),
+    // Generic fallback — capture everything else
+    source: z.string().optional(),
+    event: z.string().optional(),
+    payload: z.record(z.unknown()).optional(),
+  }).passthrough(),
+  outputSchema: z.object({
+    status: z.string(),
+    eventId: z.string().optional(),
+    result: z.string(),
+  }),
+  execute: async ({ input }) => {
+    // ── 1. Detect source ──
+    const source = detectSource(input);
 
----
+    // ── 2. Derive a stable event ID for deduplication ──
+    const rawEventId = input.id
+      || (input.objectId ? `hs-${input.objectId}-${input.subscriptionType}` : undefined)
+      || (input.entityId ? `qb-${input.entityId}-${input.operation}` : undefined)
+      || `unknown-${Date.now()}`;
 
-## 🌐 Core Domain
+    const eventType = input.type
+      || input.subscriptionType
+      || (input.entity ? `${input.entity}.${input.operation}` : undefined)
+      || input.event
+      || 'unknown';
 
-- Domain: VIVIAPROPERTY.COM
-- Platform: https://turbo-tenant.zite.so/employees
-- System Type: Rental Operations OS + Employee Onboarding + Listing Syndication
+    // ── 3. Deduplication check ──
+    const existing = await WebhookEvents.findOne({
+      filters: { eventId: rawEventId },
+    });
+    if (existing) {
+      return { status: 'duplicate', eventId: rawEventId, result: 'Event already processed — skipped' };
+    }
 
----
+    // ── 4. Log the event immediately (status = Processed; update to Failed on error) ──
+    const logRecord = await WebhookEvents.create({
+      record: {
+        eventId: rawEventId,
+        source,
+        eventType,
+        status: 'Processed',
+        payload: JSON.stringify(input).slice(0, 10000),
+      },
+    });
 
-## 🧠 System Architecture
+    // ── 5. Route to handler ──
+    try {
+      switch (source) {
+        case 'Stripe':
+          await handleStripe(input, eventType);
+          break;
+        case 'HubSpot':
+          await handleHubSpot(input);
+          break;
+        case 'QuickBooks':
+          // Log only — no QuickBooks SDK connected
+          console.log(`QuickBooks event: ${eventType}`, input.entityId);
+          break;
+        default:
+          console.log(`Unrecognised source, logged for audit`, rawEventId);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      await WebhookEvents.update({
+        id: logRecord.id,
+        record: { status: 'Failed', errorMessage: message.slice(0, 250) },
+      });
+      return { status: 'error', eventId: rawEventId, result: message };
+    }
 
-
-Fillout Intake
-↓
-HubSpot CRM (Portal 147969685)
-↓
-Stripe Billing + Employee Activation
-↓
-Zite Database (Employees + Properties + Conversations)
-↓
-TurboTenant Live Listing Sync
-↓
-Marketing Syndication (Zillow / Zumper / External)
-↓
-Twilio + WhatsApp + SMS Alerts
-↓
-Cal.com Training + Onboarding Session
-
-
----
-
-## 🔁 Unified Redirect Flow (Fillout → HubSpot → Stripe → TurboTenant)
-
-
-fillout_session
-→ hubspot_contact
-→ stripe_customer
-→ stripe_checkout_session
-→ turbotenant_live_listing
-→ zite_employee_activation
-→ marketing_syndication
-
-
----
-
-## 🔑 20-Key Reusable Redirect Parameters
-
-
-email={{email}}
-phone={{phone}}
-first_name={{first_name}}
-last_name={{last_name}}
-city={{city}}
-state={{state}}
-country={{country}}
-zip={{zip}}
-role={{role}}
-employee_id={{employee_id}}
-client_reference_id={{client_reference_id}}
-hubspot_deal_id={{hubspot_deal_id}}
-stripe_customer_id={{stripe_customer_id}}
-checkout_session_id={{CHECKOUT_SESSION_ID}}
-property_id={{property_id}}
-listing_id={{listing_id}}
-signup_source={{signup_source}}
-utm_source={{utm_source}}
-utm_campaign={{utm_campaign}}
-utm_medium={{utm_medium}}
-
-
----
-
-## 💳 Stripe Employee Activation Link
-
-
-https://billing.stripe.com/p/login/test_8x200j4nogd5em60pagYU00?client_reference_id={{client_reference_id}}&email={{email}}&role=remote_property_manager
-
-
----
-
-## 🏠 TurboTenant Live Listing Embed
-
-```html
-<html>
-<body>
-<iframe 
-  style="border:none;"
-  src="https://rental.turbotenant.com/embedpropertylist.html#/PROPERTY_ID_PLACEHOLDER"
-  height="1240"
-  width="100%">
-</iframe>
-</body>
-</html>
-📡 Webhook Routing System
-TurboTenant
-https://your-n8n.com/webhook/turbotenant-lead
-Twilio SMS Inbound
-https://your-n8n.com/webhook/twilio-inbound
-HubSpot Lead Sync
-https://your-n8n.com/webhook/hubspot-lead
-🔐 API Authentication Headers
-Zite API
-Authorization: Bearer YOUR_ZITE_KEY
-HubSpot API (EU Portal 147969685)
-Authorization: Bearer YOUR_HUBSPOT_TOKEN
-Twilio
-Account SID + Auth Token (via n8n node)
-🧑‍💼 Employee Onboarding Flow (V2)
-Step 1 — Fillout Intake
-Collect employee profile
-Assign role (Remote Property Manager)
-Step 2 — HubSpot Creation
-Contact + Deal created
-Pipeline Stage = "Onboarding"
-Step 3 — Stripe Activation
-Customer created
-Checkout session generated
-Employee redirected to:
-Stripe Billing Portal
-Step 4 — TurboTenant Assignment
-Property assigned
-Listing synced
-Status = Live
-Step 5 — Zite Employee Record
-Employee ID generated
-Conversation + task routing activated
-Step 6 — Cal.com Training
-https://cal.com/turbo-rentals/tenant-landlord-services
-📊 Service Offer Options
-Rental Management
-Payment Processing
-Scheduling (Tours + Onboarding)
-Employee Onboarding System
-📲 SMS Alert System
-Publish Code Format
-SMS Logged — Publish Code: 676788
-Status: Sent → Queued → Delivered
-🧾 Custom Event Payload (Onboarding JSON)
-{
-  "workflow_version": "vivia-rentals-v2",
-  "environment": "production",
-  "automation": {
-    "stripe_redirect": true,
-    "hubspot_sync": true,
-    "turbotenant_sync": true,
-    "sms_verification": true
+    return { status: 'received', eventId: rawEventId, result: 'success' };
   },
-  "integrations": {
-    "stripe": "bpc_1TaPNUDI5ZfGRQdNl8QFpcs7",
-    "hubspot": "147969685",
-    "turbotenant": "active",
-    "zite": "enabled"
+});
+
+// ── Source detection ──
+function detectSource(input: Record<string, unknown>): string {
+  if (typeof input.type === 'string' && (input.type.includes('payment_intent') || input.type.includes('charge') || input.type.includes('invoice') || input.type.includes('customer') || input.type.includes('checkout'))) return 'Stripe';
+  if (input.portalId || input.subscriptionType) return 'HubSpot';
+  if (input.entity || (typeof input.source === 'string' && input.source === 'quickbooks')) return 'QuickBooks';
+  if (typeof input.source === 'string') return input.source;
+  return 'Unknown';
+}
+
+// ── Stripe handler ──
+async function handleStripe(input: Record<string, unknown>, eventType: string) {
+  const dataObj = (input.data as Record<string, unknown>)?.object as Record<string, unknown> | undefined;
+  if (!dataObj) return;
+
+  if (eventType === 'payment_intent.succeeded') {
+    const email = dataObj.receipt_email as string | undefined;
+    if (email) {
+      // Update matching employee's payroll status
+      const emp = await Employees.findOne({ filters: { email } });
+      if (emp) {
+        await Employees.update({ id: emp.id, record: { payrollStatus: 'Active' } });
+      }
+    }
+    console.log('Stripe payment succeeded:', dataObj.id, 'amount:', dataObj.amount);
+  }
+
+  if (eventType === 'payment_intent.payment_failed') {
+    console.log('Stripe payment failed:', dataObj.id);
+  }
+
+  if (eventType === 'customer.created') {
+    console.log('Stripe customer created:', dataObj.id);
   }
 }
-🔄 Multi-Tenant Routing Rules
-Condition	Action
-Renter	Tour scheduling + SMS invite
-Landlord	Listing onboarding
-Employee	Stripe activation + training
-Lead	HubSpot + Zite sync
-🚀 Final System Behavior
-All leads are captured instantly
-Employees are auto-assigned
-Stripe activates onboarding access
-TurboTenant listings go live automatically
-Twilio sends SMS confirmations
-HubSpot tracks full lifecycle
-🏁 Production Status
-Environment: Production Ready
-Version: v3
-Deployment: Active
-Domains: VIVIAPROPERTY.COM
-May 27, 03:11:05 PM: [AR]-[cleanup_stage] Successfully uploaded cumulative_diff to S3May 27, 03:11:05 PM: [AR]-[cleanup_stage] Updating agent runner with cumulative diff S3 keyMay 27, 03:11:05 PM: [AR]-[tracing] ⏳ TRACE: update-runner starting...May 27, 03:11:05 PM: [AR]-[tracing] ✅ TRACE: PUT completed in 89.69ms [http.request.method=PUT, url.full=https://api.netlify.com/api/v1/agent_runners/6a1740e222fcd4bc561d6e27, url.host=api.netlify.com, url.scheme=https, server.address=api.netlify.com, server.port=, http.response.status_code=200]May 27, 03:11:05 PM: [AR]-[api] Request ID for https://api.netlify.com/api/v1/agent_runners/6a1740e222fcd4bc561d6e27: 9b97f08b-72bb-4b28-82e2-32716587ef73May 27, 03:11:05 PM: [AR]-[tracing] ✅ TRACE: update-runner completed in 90.87msMay 27, 03:11:05 PM: [AR]-[cleanup_stage] Updated agent runner with resultMay 27, 03:11:05 PM: [AR]-[tracing] ⏳ TRACE: update-runner-session starting...May 27, 03:11:06 PM: [AR]-[api] Request ID for https://api.netlify.com/api/v1/agent_runners/6a1740e222fcd4bc561d6e27/sessions/6a1740e222fcd4bc561d6e29: 786611f5-2ddd-47ff-a75f-21836b4c5856May 27, 03:11:06 PM: [AR]-[tracing] ✅ TRACE: PUT completed in 510.59ms [http.request.method=PUT, url.full=https://api.netlify.com/api/v1/agent_runners/6a1740e222fcd4bc561d6e27/sessions/6a1740e222fcd4bc561d6e29, url.host=api.netlify.com, url.scheme=https, server.address=api.netlify.com, server.port=, http.response.status_code=200]May 27, 03:11:06 PM: [AR]-[tracing] ✅ TRACE: update-runner-session completed in 512.01msMay 27, 03:11:06 PM: [AR]-[cleanup_stage] Finished updating agent runner with resultMay 27, 03:11:06 PM: [AR]-[tracing] ✅ TRACE: cleanup-stage completed in 738.49msMay 27, 03:11:06 PM: HEAD is now at c3dcbd7 Agent runnerMay 27, 03:11:06 PM: [AR]-[tracing] ✅ TRACE: run-pipeline completed in 225916.48msMay 27, 03:11:06 PM: [AR]-[bin_cmd] Finished agentMay 27, 03:11:06 PM: Finished processing dev server in 3m50.017sMay 27, 03:11:06 PM: ==================================================================May 27, 03:11:06 PM:
+
+// ── HubSpot handler ──
+async function handleHubSpot(input: Record<string, unknown>) {
+  const subType = input.subscriptionType as string | undefined;
+  const objectId = input.objectId as number | undefined;
+
+  if (subType === 'contact.propertyChange' && objectId) {
+    // Sync HubSpot contact changes back to employee record
+    const hubspot = new Client({ accessToken: process.env.ZITE_HUBSPOT_ACCESS_TOKEN });
+    try {
+      const contact = await hubspot.crm.contacts.basicApi.getById(String(objectId), ['firstname', 'lastname', 'email', 'phone', 'lifecyclestage']);
+      const props = contact.properties;
+
+      const emp = await Employees.findOne({ filters: { hubSpotContactId: String(objectId) } });
+      if (emp) {
+        await Employees.update({
+          id: emp.id,
+          record: {
+            firstName: props.firstname || undefined,
+            lastName: props.lastname || undefined,
+            phone: props.phone || undefined,
+          },
+        });
+      }
+    } catch {
+      console.log('HubSpot contact sync skipped for objectId:', objectId);
+    }
+  }
+
+  if (subType === 'deal.propertyChange') {
+    console.log('HubSpot deal updated:', objectId);
+  }
+}
